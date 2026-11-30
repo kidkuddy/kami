@@ -24,6 +24,19 @@ type Pause struct {
 	Since time.Time `json:"since"`
 }
 
+// holdStates (KAMI_HOLD_STATES, comma-separated) parks every run entering one of these states, on
+// this daemon only: a lease worker stops before what it may not do (merge, ship, dev tests) and
+// hands the run back parked there; the daemon it returns to enters the state as usual.
+var holdStates = func() map[string]bool {
+	m := map[string]bool{}
+	for _, s := range strings.Split(os.Getenv("KAMI_HOLD_STATES"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			m[s] = true
+		}
+	}
+	return m
+}()
+
 // ponytail: one JSON file; pauses are rare and tiny.
 func (e *Engine) pausesFile() string { return filepath.Join(e.Home, "pauses.json") }
 

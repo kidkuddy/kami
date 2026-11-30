@@ -415,7 +415,7 @@ func (e *Engine) enter(r *Run, name string) {
 		e.finish(r, StFailed, fmt.Sprintf("state %q does not exist", name))
 		return
 	}
-	if e.held(r) {
+	if e.held(r) || holdStates[name] {
 		e.park(r, name)
 		return
 	}

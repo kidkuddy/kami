@@ -1346,8 +1346,12 @@ func TestLeaseChild(t *testing.T) {
 	expect(t, "path mapped", vm.show(kid1).Vars["where"], vm.root+"/x")
 	vc := vm.openContract(kid1, short)
 	expect(t, "same contract", vc.ID, c1.ID)
+	vm.stop() // restart the worker with states it must not run (KAMI_HOLD_STATES)
+	vm.vars = append(vm.vars, "KAMI_HOLD_STATES=merge, shipped")
+	vm.start()
 	vm.must("contract", "resolve", vc.ID, "ship")
-	vm.waitStatus(kid1, "done", short)
+	held := vm.waitRun(kid1, short, "parked at shipped", func(v runView) bool { return v.Step != nil && v.Step.Kind == "paused" })
+	expect(t, "held state", held.State, "shipped")
 
 	back := filepath.Join(vm.root, "morning")
 	vm.lease("out", kid1, "-o", back, "--events")
@@ -1355,7 +1359,7 @@ func TestLeaseChild(t *testing.T) {
 	if s.Events == 0 {
 		t.Fatal("no events carried back")
 	}
-	k := mac.waitStatus(kid1, "done", short)
+	k := mac.waitStatus(kid1, "done", short) // the Mac enters the held state as usual
 	expect(t, "report", k.Report, "shipped 1 at "+mac.root+"/x")
 	expect(t, "audit origin", originOf(k, "contract.resolved") != "", true)
 	mac.refused(5, "owned here", "lease", "in", out) // the stale outbound bundle cannot overwrite it
