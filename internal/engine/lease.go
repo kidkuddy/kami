@@ -275,10 +275,29 @@ func (e *Engine) LeaseIn(dir string, maps []string, force bool) (*LeaseSummary, 
 		if err != nil {
 			return nil, uerr("INVALID", "pinned workflow %s/%s does not load here: %v", d.Kekkai, d.Workflow, err)
 		}
+		if w.Hash != d.Hash { // the hash is over the files: a bundle cannot pin other code under a known hash
+			return nil, uerr("INVALID", "pinned workflow %s/%s: files hash to %s, bundle says %s", d.Kekkai, d.Workflow, w.Hash, d.Hash)
+		}
 		if err := e.Mem.SaveDef(d.Hash, d.Kekkai, d.Workflow, d.Entry, d.Files); err != nil {
 			return nil, err
 		}
 		e.defs[d.Hash] = w
+	}
+	// r.State names step dirs (runs/<id>/<state>.<visit>.<attempt>): it must be a state of the run's pinned workflow.
+	for _, r := range b.Runs {
+		if w := e.defs[r.DefHash]; w == nil || w.States[r.State] == nil {
+			return nil, uerr("INVALID", "bundle run %s: state %q is not in its pinned workflow %s", r.ID, r.State, r.DefHash)
+		}
+	}
+	kekkaiOf := map[string]string{}
+	for _, r := range b.Runs {
+		kekkaiOf[r.ID] = r.Kekkai
+	}
+	for _, c := range b.Contracts {
+		if !safeID.MatchString(c.ID) {
+			return nil, uerr("INVALID", "bundle contract %q: not a valid id", c.ID)
+		}
+		c.Kekkai = kekkaiOf[c.RunID] // its resolver comes from its run's kekkai, never one the bundle names
 	}
 
 	sum := &LeaseSummary{Dir: dir, Origin: b.From}

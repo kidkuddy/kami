@@ -1395,6 +1395,13 @@ func TestLeaseRefusesBadBundle(t *testing.T) {
 	e.refused(4, "not a valid id", "lease", "in", dir)
 	os.WriteFile(filepath.Join(dir, "lease.json"), []byte(`{"from":"x","runs":[{"id":"06h2s9f9f00gqaktmg2m3zyg68","kekkai":"../../x","workflow":"gate","state":"ship_it","status":"waiting"}]}`), 0o600)
 	e.refused(4, "not a valid id", "lease", "in", dir)
+	id := e.start_("gate")
+	e.openContract(id, short)
+	out := filepath.Join(e.root, "out")
+	e.lease("out", id, "-o", out)
+	raw, _ := os.ReadFile(filepath.Join(out, "lease.json"))
+	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"state": "ship_it"`), []byte(`"state": "../../escape"`), 1), 0o600)
+	e.refused(4, "not in its pinned workflow", "lease", "in", dir, "--force")
 	if _, err := os.Stat(filepath.Join(e.home, "escape")); err == nil {
 		t.Fatal("a bundle wrote outside runs/")
 	}
