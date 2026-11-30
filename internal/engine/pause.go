@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"kami/internal/kamui"
+	"kami/internal/kekkai"
 )
 
 // Pause holds a kekkai's runs: a run entering a state parks there instead (step kind
@@ -129,6 +130,9 @@ func (e *Engine) PauseKekkai(k string, until *time.Time, except []string) (*Paus
 		return nil, uerr("INVALID", "--until %s is in the past", until.Local().Format(time.RFC3339))
 	}
 	p := &Pause{Until: until, Except: except, Since: now()}
+	if old := e.pauses[k]; old != nil { // re-pausing (e.g. adding --until) keeps the hold's start and its allows
+		p.Since, p.Allow = old.Since, old.Allow
+	}
 	e.pauses[k] = p
 	if err := e.savePauses(); err != nil {
 		return nil, err
@@ -169,7 +173,36 @@ func (e *Engine) resume(k string) []string {
 		}
 	}
 	e.event(nil, "kekkai.resumed", map[string]any{"kekkai": k, "runs": resumed})
+	e.runOnResume(k)
 	return resumed
+}
+
+// onResumeTimeout bounds a kekkai's on_resume command (a night-in waits for busy runs).
+const onResumeTimeout = time.Hour
+
+// runOnResume starts kekkai k's on_resume command, if it has one; its end is logged, never waited for.
+func (e *Engine) runOnResume(k string) {
+	kk, err := kekkai.Load(e.Home, k)
+	if err != nil || kk.OnResume == "" {
+		return
+	}
+	args, _, err := commandArgs(kk.OnResume, nil, kk)
+	if err != nil {
+		e.Bus.Append(k, "", "kekkai.on_resume", map[string]any{"command": kk.OnResume, "error": err.Error()})
+		return
+	}
+	dir := filepath.Join(e.Home, "hooks", k)
+	os.MkdirAll(dir, 0o700)
+	env := kk.WorkerEnv(map[string]string{"PATH": e.workerPath(), "KAMI_SOCK": e.Sock})
+	_, err = startProc(procSpec{Args: args, Dir: dir, Env: env, Timeout: onResumeTimeout, LogDir: dir}, "", func(res procResult) {
+		e.Bus.Append(k, "", "kekkai.on_resume", map[string]any{"command": kk.OnResume, "exit": res.Exit,
+			"timed_out": res.TimedOut, "stderr": tail(res.Stderr, 2000)})
+	})
+	if err != nil {
+		e.Bus.Append(k, "", "kekkai.on_resume", map[string]any{"command": kk.OnResume, "error": err.Error()})
+		return
+	}
+	e.Bus.Append(k, "", "kekkai.on_resume.started", map[string]any{"command": kk.OnResume})
 }
 
 // activeIDs lists the runs not yet finished, sorted.

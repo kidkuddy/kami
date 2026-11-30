@@ -49,6 +49,9 @@ type Kekkai struct {
 	Workers           map[string]Worker `yaml:"workers" json:"workers,omitempty"`
 	AFKDefault        *Mode             `yaml:"afk_default" json:"afk_default,omitempty"`
 	MementoNamespaces []string          `yaml:"memento_namespaces" json:"memento_namespaces,omitempty"`
+	// OnResume runs (kekkai-relative, like a script) each time the kekkai resumes from a pause,
+	// after its runs are released: e.g. take the night shift's runs back from a lease worker.
+	OnResume string `yaml:"on_resume" json:"on_resume,omitempty"`
 
 	Dir string            `yaml:"-" json:"dir"`
 	Env map[string]string `yaml:"-" json:"-"`

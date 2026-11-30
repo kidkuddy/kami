@@ -1438,3 +1438,38 @@ func TestLeaseHeldState(t *testing.T) {
 	mac.must("contract", "resolve", mac.openContract(id, short).ID, "ship")
 	mac.waitStatus(id, "done", short)
 }
+
+// --- on_resume: a kekkai's hook runs each time it resumes ---------------------------------
+
+func TestOnResume(t *testing.T) {
+	e := newEnv(t)
+	yaml := filepath.Join(e.home, "kekkai", "test", "kekkai.yaml")
+	raw, _ := os.ReadFile(yaml)
+	os.WriteFile(yaml, append(raw, []byte("on_resume: scripts/on-resume.sh\n")...), 0o600)
+	mark := filepath.Join(e.root, "resumed")
+	os.WriteFile(filepath.Join(e.home, "kekkai", "test", "scripts", "on-resume.sh"),
+		[]byte("#!/bin/sh\necho \"$KAMI_SOCK\" >> "+mark+"\n"), 0o755)
+	e.must("kekkai", "pause", "test")
+	e.must("kekkai", "pause", "test", "--until", time.Now().Add(2*time.Second).Format(time.RFC3339)) // re-pause with an end
+	deadline := time.Now().Add(short)
+	for {
+		if b, err := os.ReadFile(mark); err == nil && len(bytes.TrimSpace(b)) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("on_resume did not run when the pause ended")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for { // events tail --json prints one event per line; the hook's exit is logged when it ends
+		cmd := exec.Command(kamiBin, "--json", "events", "tail", "--type", "kekkai.on_resume")
+		cmd.Env = e.vars
+		if out, _ := cmd.Output(); bytes.Contains(out, []byte(`"exit":0`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no kekkai.on_resume event with exit 0")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
