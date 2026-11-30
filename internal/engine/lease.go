@@ -310,6 +310,10 @@ func (e *Engine) LeaseIn(dir string, maps []string, force, acceptDefs bool) (*Le
 		if o := owner[r.DefHash]; o != [2]string{r.Kekkai, r.Workflow} {
 			return nil, uerr("INVALID", "bundle run %s says %s/%s, but its workflow %s is pinned here as %s/%s", r.ID, r.Kekkai, r.Workflow, r.DefHash, o[0], o[1])
 		}
+		if holdStates[r.State] && !Terminal(r.Status) && r.Step != nil && r.Step.Kind != "paused" {
+			// a hold acts on entering a state: one already in it (a merge wait) would resume here and do it
+			return nil, uerr("INVALID", "bundle run %s is already in %s, which this daemon holds: keep it where it is", r.ID, r.State)
+		}
 		byID[r.ID] = r
 	}
 	for _, c := range b.Contracts {

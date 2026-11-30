@@ -1422,3 +1422,19 @@ func TestLeaseRefusesBadBundle(t *testing.T) {
 		t.Fatal("a bundle wrote outside runs/")
 	}
 }
+
+func TestLeaseHeldState(t *testing.T) {
+	t.Parallel()
+	mac, vm := makeEnv(t), makeEnv(t)
+	vm.stop()
+	vm.vars = append(vm.vars, "KAMI_HOLD_STATES=ship_it")
+	vm.start()
+	id := mac.start_("gate")
+	mac.openContract(id, short)
+	out := filepath.Join(mac.root, "night")
+	mac.lease("out", id, "-o", out)
+	vm.refused(4, "already in ship_it", "lease", "in", out, "--accept-defs")
+	mac.lease("in", out) // taking it back undoes the lease
+	mac.must("contract", "resolve", mac.openContract(id, short).ID, "ship")
+	mac.waitStatus(id, "done", short)
+}
