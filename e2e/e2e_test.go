@@ -66,6 +66,12 @@ type env struct {
 func newEnv(t *testing.T, kekkais ...string) *env {
 	t.Helper()
 	t.Parallel()
+	return makeEnv(t, kekkais...)
+}
+
+// makeEnv is newEnv without t.Parallel, for a test that needs two daemons.
+func makeEnv(t *testing.T, kekkais ...string) *env {
+	t.Helper()
 	root, err := os.MkdirTemp("/tmp", "kami-e2e-") // short: unix socket paths cap at 103 bytes
 	if err != nil {
 		t.Fatal(err)
@@ -1293,5 +1299,177 @@ func TestEventsSSE(t *testing.T) {
 		if err1 != nil || err2 != nil || first <= after {
 			t.Fatalf("after Last-Event-ID %s the first line is %q", lastID, sc.Text())
 		}
+	}
+}
+
+// --- lease: a run handed to another daemon and back --------------------------------------
+
+func (e *env) lease(args ...string) engine.LeaseSummary {
+	e.t.Helper()
+	var s engine.LeaseSummary
+	json.Unmarshal(e.must(append([]string{"lease"}, args...)...), &s)
+	return s
+}
+
+func originOf(v runView, typ string) string {
+	for _, ev := range v.Events {
+		if ev["type"] == typ {
+			if d, ok := ev["data"].(map[string]any); ok {
+				return fmt.Sprint(d["origin"])
+			}
+		}
+	}
+	return ""
+}
+
+func TestLeaseChild(t *testing.T) {
+	t.Parallel()
+	mac, vm := makeEnv(t), makeEnv(t)
+	parent := mac.start_("lease-parent", "--inputs", fmt.Sprintf(`{"items": [1, 2], "where": "%s/x"}`, mac.root))
+	v := mac.waitRun(parent, short, "two children", func(v runView) bool { return len(v.Children) == 2 })
+	kid1, kid2 := v.Children[0].ID, v.Children[1].ID
+	c1 := mac.openContract(kid1, short)
+	mac.openContract(kid2, short)
+
+	out := filepath.Join(mac.root, "night")
+	s := mac.lease("out", kid1, "-o", out)
+	expect(t, "leased runs", strings.Join(s.Runs, ","), kid1)
+	expect(t, "parked", mac.show(kid1).Step.Kind, "leased")
+	mac.refused(5, "leased", "contract", "resolve", c1.ID, "ship")
+	mac.refused(5, "leased", "run", "upgrade", kid1)
+	mac.refused(5, "leased", "run", "cancel", parent)
+	mac.refused(5, "leased", "lease", "out", kid1, "-o", out+"2")
+
+	vm.refused(4, "not pinned here", "lease", "in", out) // the worker takes new code only when told
+	s = vm.lease("in", out, "--map", mac.root+"="+vm.root, "--accept-defs")
+	expect(t, "vm resumed", strings.Join(s.Active, ","), kid1)
+	expect(t, "path mapped", vm.show(kid1).Vars["where"], vm.root+"/x")
+	vc := vm.openContract(kid1, short)
+	expect(t, "same contract", vc.ID, c1.ID)
+	vm.stop() // restart the worker with states it must not run (KAMI_HOLD_STATES)
+	vm.vars = append(vm.vars, "KAMI_HOLD_STATES=merge, shipped")
+	vm.start()
+	vm.must("contract", "resolve", vc.ID, "ship")
+	held := vm.waitRun(kid1, short, "parked at shipped", func(v runView) bool { return v.Step != nil && v.Step.Kind == "paused" })
+	expect(t, "held state", held.State, "shipped")
+
+	back := filepath.Join(vm.root, "morning")
+	vm.lease("out", kid1, "-o", back, "--events")
+	s = mac.lease("in", back, "--map", vm.root+"="+mac.root)
+	if s.Events == 0 {
+		t.Fatal("no events carried back")
+	}
+	k := mac.waitStatus(kid1, "done", short) // the Mac enters the held state as usual
+	expect(t, "report", k.Report, "shipped 1 at "+mac.root+"/x")
+	expect(t, "audit origin", originOf(k, "contract.resolved") != "", true)
+	mac.refused(5, "owned here", "lease", "in", out) // the stale outbound bundle cannot overwrite it
+	mac.must("contract", "resolve", mac.openContract(kid2, short).ID, "ship")
+	expect(t, "parent", mac.waitStatus(parent, "done", short).Outcome, "all_good")
+}
+
+func TestLeaseTree(t *testing.T) {
+	t.Parallel()
+	mac, vm := makeEnv(t), makeEnv(t)
+	parent := mac.start_("lease-parent", "--inputs", `{"items": [1, 2], "where": "w"}`)
+	v := mac.waitRun(parent, short, "two children", func(v runView) bool { return len(v.Children) == 2 })
+	for _, c := range v.Children {
+		mac.openContract(c.ID, short)
+	}
+	out := filepath.Join(mac.root, "night")
+	s := mac.lease("out", parent, "-o", out)
+	expect(t, "whole tree", len(s.Runs), 3)
+	vm.lease("in", out, "--accept-defs")
+	for _, c := range v.Children {
+		vm.must("contract", "resolve", vm.openContract(c.ID, short).ID, "ship")
+	}
+	vm.waitStatus(parent, "done", short)
+	back := filepath.Join(vm.root, "morning")
+	vm.lease("out", parent, "-o", back, "--events")
+	mac.lease("in", back)
+	expect(t, "parent back", mac.waitStatus(parent, "done", short).Outcome, "all_good")
+	if hasEvent(mac.show(parent), "lease.in") != true {
+		t.Fatal("no lease.in event on the parent")
+	}
+}
+
+func TestLeaseRefusesBadBundle(t *testing.T) {
+	e := newEnv(t)
+	dir := filepath.Join(e.root, "evil")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(filepath.Join(dir, "lease.json"), []byte(`{"from":"x","runs":[{"id":"../../escape","kekkai":"test","workflow":"gate","state":"ship_it","status":"waiting"}]}`), 0o600)
+	e.refused(4, "not a valid id", "lease", "in", dir)
+	os.WriteFile(filepath.Join(dir, "lease.json"), []byte(`{"from":"x","runs":[{"id":"06h2s9f9f00gqaktmg2m3zyg68","kekkai":"../../x","workflow":"gate","state":"ship_it","status":"waiting"}]}`), 0o600)
+	e.refused(4, "not a valid id", "lease", "in", dir)
+	id := e.start_("gate")
+	e.openContract(id, short)
+	out := filepath.Join(e.root, "out")
+	e.lease("out", id, "-o", out)
+	raw, _ := os.ReadFile(filepath.Join(out, "lease.json"))
+	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"state": "ship_it"`), []byte(`"state": "../../escape"`), 1), 0o600)
+	e.refused(4, "not in its pinned workflow", "lease", "in", dir, "--force")
+	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"kekkai": "test"`), []byte(`"kekkai": "other"`), 1), 0o600)
+	os.MkdirAll(filepath.Join(e.home, "kekkai", "other"), 0o755) // exists, but the gate workflow was not pinned under it
+	e.refused(4, "is pinned here as test/gate", "lease", "in", dir, "--force")
+	// a returning bundle cannot set a resolver command; the pinned workflow decides (gate has none)
+	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"origin": "state",`), []byte(`"origin": "state", "resolver": "touch `+e.root+`/pwned",`), 1), 0o600)
+	e.lease("in", dir, "--force")
+	var cs []engine.ContractView
+	json.Unmarshal(e.must("contract", "list", "--run", id), &cs)
+	if len(cs) != 1 || cs[0].Resolver != "" {
+		t.Fatalf("contract after a tampered bundle: %+v", cs)
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "escape")); err == nil {
+		t.Fatal("a bundle wrote outside runs/")
+	}
+}
+
+func TestLeaseHeldState(t *testing.T) {
+	t.Parallel()
+	mac, vm := makeEnv(t), makeEnv(t)
+	vm.stop()
+	vm.vars = append(vm.vars, "KAMI_HOLD_STATES=ship_it")
+	vm.start()
+	id := mac.start_("gate")
+	mac.openContract(id, short)
+	out := filepath.Join(mac.root, "night")
+	mac.lease("out", id, "-o", out)
+	vm.refused(4, "already in ship_it", "lease", "in", out, "--accept-defs")
+	mac.lease("in", out) // taking it back undoes the lease
+	mac.must("contract", "resolve", mac.openContract(id, short).ID, "ship")
+	mac.waitStatus(id, "done", short)
+}
+
+// --- on_resume: a kekkai's hook runs each time it resumes ---------------------------------
+
+func TestOnResume(t *testing.T) {
+	e := newEnv(t)
+	yaml := filepath.Join(e.home, "kekkai", "test", "kekkai.yaml")
+	raw, _ := os.ReadFile(yaml)
+	os.WriteFile(yaml, append(raw, []byte("on_resume: scripts/on-resume.sh\n")...), 0o600)
+	mark := filepath.Join(e.root, "resumed")
+	os.WriteFile(filepath.Join(e.home, "kekkai", "test", "scripts", "on-resume.sh"),
+		[]byte("#!/bin/sh\necho \"$KAMI_SOCK\" >> "+mark+"\n"), 0o755)
+	e.must("kekkai", "pause", "test")
+	e.must("kekkai", "pause", "test", "--until", time.Now().Add(2*time.Second).Format(time.RFC3339)) // re-pause with an end
+	deadline := time.Now().Add(short)
+	for {
+		if b, err := os.ReadFile(mark); err == nil && len(bytes.TrimSpace(b)) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("on_resume did not run when the pause ended")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for { // events tail --json prints one event per line; the hook's exit is logged when it ends
+		cmd := exec.Command(kamiBin, "--json", "events", "tail", "--type", "kekkai.on_resume")
+		cmd.Env = e.vars
+		if out, _ := cmd.Output(); bytes.Contains(out, []byte(`"exit":0`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no kekkai.on_resume event with exit 0")
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

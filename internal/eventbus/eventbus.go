@@ -64,15 +64,9 @@ func (b *Bus) Close() error { return b.db.Close() }
 // Append writes an event and fans it out. A write error is returned but the
 // event still reaches live subscribers: the log is a record, not state.
 func (b *Bus) Append(kekkai, run, typ string, data map[string]any) (Event, error) {
-	e := Event{TS: time.Now().UTC(), Kekkai: kekkai, Run: run, Type: typ, Data: data}
-	raw, _ := json.Marshal(data)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	res, err := b.db.Exec(`INSERT INTO events(ts,kekkai,run,type,data) VALUES(?,?,?,?,?)`,
-		e.TS.Format(time.RFC3339Nano), e.Kekkai, e.Run, e.Type, string(raw))
-	if err == nil {
-		e.ID, _ = res.LastInsertId()
-	}
+	e, err := b.insert(time.Now(), kekkai, run, typ, data)
 	for ch, f := range b.subs {
 		if f.match(e) {
 			select {
@@ -80,6 +74,25 @@ func (b *Bus) Append(kekkai, run, typ string, data map[string]any) (Event, error
 			default: // a slow reader drops events rather than stalling the engine
 			}
 		}
+	}
+	return e, err
+}
+
+// Record writes an event that happened elsewhere (carried over by a lease) at its own time. It
+// reaches no live subscriber: it is history, and adapters such as POWER must not replay it as news.
+func (b *Bus) Record(ts time.Time, kekkai, run, typ string, data map[string]any) (Event, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.insert(ts, kekkai, run, typ, data)
+}
+
+func (b *Bus) insert(ts time.Time, kekkai, run, typ string, data map[string]any) (Event, error) {
+	e := Event{TS: ts.UTC(), Kekkai: kekkai, Run: run, Type: typ, Data: data}
+	raw, _ := json.Marshal(data)
+	res, err := b.db.Exec(`INSERT INTO events(ts,kekkai,run,type,data) VALUES(?,?,?,?,?)`,
+		e.TS.Format(time.RFC3339Nano), e.Kekkai, e.Run, e.Type, string(raw))
+	if err == nil {
+		e.ID, _ = res.LastInsertId()
 	}
 	return e, err
 }

@@ -147,6 +147,41 @@ func (e *Engine) Handler() http.Handler {
 		run, err := e.StartRun(req.Kekkai, req.Workflow, req.Entry, normMap(req.Inputs), afk)
 		reply(w, e.view(run), err)
 	})
+	m.HandleFunc("POST /lease/out", func(w http.ResponseWriter, r *http.Request) {
+		if err := workerOnly(r); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		var req struct {
+			Runs   []string
+			Dir    string
+			Events bool
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		sum, err := e.LeaseOut(req.Runs, req.Dir, req.Events)
+		reply(w, sum, err)
+	})
+	m.HandleFunc("POST /lease/in", func(w http.ResponseWriter, r *http.Request) {
+		if err := workerOnly(r); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		var req struct {
+			Dir        string
+			Map        []string
+			Force      bool
+			AcceptDefs bool `json:"accept_defs"`
+		}
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		sum, err := e.LeaseIn(req.Dir, req.Map, req.Force, req.AcceptDefs)
+		reply(w, sum, err)
+	})
 	m.HandleFunc("GET /runs", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, e.ListRuns(r.URL.Query().Get("status"), r.URL.Query().Get("kekkai"), r.URL.Query()["var"]), nil)
 	})

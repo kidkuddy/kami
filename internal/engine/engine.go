@@ -212,6 +212,9 @@ func (e *Engine) recover(r *Run) {
 		e.enter(r, r.State)
 		return
 	}
+	if st.Kind == KLeased {
+		return // another daemon owns it until its bundle comes back
+	}
 	e.event(r, "run.recovered", map[string]any{"state": r.State, "kind": st.Kind, "phase": st.Phase})
 	e.armHeartbeat(r)
 	switch st.Kind {
@@ -412,7 +415,7 @@ func (e *Engine) enter(r *Run, name string) {
 		e.finish(r, StFailed, fmt.Sprintf("state %q does not exist", name))
 		return
 	}
-	if e.held(r) {
+	if e.held(r) || holdStates[name] {
 		e.park(r, name)
 		return
 	}
@@ -577,6 +580,9 @@ func (e *Engine) busy(r *Run) bool {
 }
 
 func (e *Engine) upgrade(r *Run, state string, vars map[string]any) error {
+	if e.leased(r) {
+		return leasedErr(r)
+	}
 	if Terminal(r.Status) {
 		return uerr("CONFLICT", "run %s is already %s (kami run reopen <id> --state S takes it back)", r.ID, r.Status)
 	}
@@ -735,6 +741,11 @@ func (e *Engine) Cancel(id string) (*Run, error) {
 	}
 	if Terminal(r.Status) {
 		return nil, uerr("CONFLICT", "run %s is already %s", r.ID, r.Status)
+	}
+	for _, x := range e.leaseTree([]*Run{r}) {
+		if e.leased(x) {
+			return nil, leasedErr(x)
+		}
 	}
 	e.cancelTree(r)
 	return r, nil

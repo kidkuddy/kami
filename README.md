@@ -89,6 +89,18 @@ kami kekkai pause work --until 09:00 --except chat,converse
 kami kekkai resume work            # or wait for 09:00
 ```
 
+A kekkai's `on_resume: <command>` (in `kekkai.yaml`, kekkai-relative like a script) runs each
+time it resumes, after its runs are released; its exit lands in the log as `kekkai.on_resume`.
+
+## Leases: a night worker
+
+`kami lease out <run>... -o DIR` hands runs (and their children) to another Kami daemon and parks
+them here; `kami lease in DIR [--map FROM=TO]` loads a bundle and resumes its runs. A worker daemon
+started with `KAMI_NO_TRIGGERS=1` runs no cron, and `KAMI_HOLD_STATES=a,b` parks any run entering
+those states, so it hands them back before merging or shipping. Only the worker passes
+`--accept-defs`: a bundle coming back never brings workflow code or resolver commands. Events the
+runs made over there come back with their time and origin, and are not replayed to adapters.
+
 ## Slack: POWER
 
 Kami's Slack surface is [POWER](https://github.com/kidkuddy/power), a separate repo and binary
