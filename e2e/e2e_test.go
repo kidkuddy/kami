@@ -1403,6 +1403,9 @@ func TestLeaseRefusesBadBundle(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(out, "lease.json"))
 	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"state": "ship_it"`), []byte(`"state": "../../escape"`), 1), 0o600)
 	e.refused(4, "not in its pinned workflow", "lease", "in", dir, "--force")
+	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"kekkai": "test"`), []byte(`"kekkai": "other"`), 1), 0o600)
+	os.MkdirAll(filepath.Join(e.home, "kekkai", "other"), 0o755) // exists, but the gate workflow was not pinned under it
+	e.refused(4, "is pinned here as test/gate", "lease", "in", dir, "--force")
 	// a returning bundle cannot set a resolver command; the pinned workflow decides (gate has none)
 	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"origin": "state",`), []byte(`"origin": "state", "resolver": "touch `+e.root+`/pwned",`), 1), 0o600)
 	e.lease("in", dir, "--force")

@@ -289,10 +289,26 @@ func (e *Engine) LeaseIn(dir string, maps []string, force, acceptDefs bool) (*Le
 		e.defs[d.Hash] = w
 	}
 	// r.State names step dirs (runs/<id>/<state>.<visit>.<attempt>): it must be a state of the run's pinned workflow.
+	// A run's kekkai picks the scripts and resolvers its workflow runs: it must be the kekkai (and
+	// workflow) its definition was pinned under here, not whatever the bundle says.
+	owner := map[string][2]string{}
+	if rows, err := e.Mem.Query("SELECT hash, kekkai, workflow FROM defs"); err == nil {
+		for _, row := range rows {
+			h, _ := row["hash"].(string)
+			k, _ := row["kekkai"].(string)
+			w, _ := row["workflow"].(string)
+			owner[h] = [2]string{k, w}
+		}
+	} else {
+		return nil, err
+	}
 	byID := map[string]*Run{}
 	for _, r := range b.Runs {
 		if w := e.defs[r.DefHash]; w == nil || w.States[r.State] == nil || !safeName.MatchString(r.State) {
 			return nil, uerr("INVALID", "bundle run %s: state %q is not in its pinned workflow %s", r.ID, r.State, r.DefHash)
+		}
+		if o := owner[r.DefHash]; o != [2]string{r.Kekkai, r.Workflow} {
+			return nil, uerr("INVALID", "bundle run %s says %s/%s, but its workflow %s is pinned here as %s/%s", r.ID, r.Kekkai, r.Workflow, r.DefHash, o[0], o[1])
 		}
 		byID[r.ID] = r
 	}
