@@ -1340,7 +1340,8 @@ func TestLeaseChild(t *testing.T) {
 	mac.refused(5, "leased", "run", "cancel", parent)
 	mac.refused(5, "leased", "lease", "out", kid1, "-o", out+"2")
 
-	s = vm.lease("in", out, "--map", mac.root+"="+vm.root)
+	vm.refused(4, "not pinned here", "lease", "in", out) // the worker takes new code only when told
+	s = vm.lease("in", out, "--map", mac.root+"="+vm.root, "--accept-defs")
 	expect(t, "vm resumed", strings.Join(s.Active, ","), kid1)
 	expect(t, "path mapped", vm.show(kid1).Vars["where"], vm.root+"/x")
 	vc := vm.openContract(kid1, short)
@@ -1373,7 +1374,7 @@ func TestLeaseTree(t *testing.T) {
 	out := filepath.Join(mac.root, "night")
 	s := mac.lease("out", parent, "-o", out)
 	expect(t, "whole tree", len(s.Runs), 3)
-	vm.lease("in", out)
+	vm.lease("in", out, "--accept-defs")
 	for _, c := range v.Children {
 		vm.must("contract", "resolve", vm.openContract(c.ID, short).ID, "ship")
 	}
@@ -1402,6 +1403,14 @@ func TestLeaseRefusesBadBundle(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(out, "lease.json"))
 	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"state": "ship_it"`), []byte(`"state": "../../escape"`), 1), 0o600)
 	e.refused(4, "not in its pinned workflow", "lease", "in", dir, "--force")
+	// a returning bundle cannot set a resolver command; the pinned workflow decides (gate has none)
+	os.WriteFile(filepath.Join(dir, "lease.json"), bytes.Replace(raw, []byte(`"origin": "state",`), []byte(`"origin": "state", "resolver": "touch `+e.root+`/pwned",`), 1), 0o600)
+	e.lease("in", dir, "--force")
+	var cs []engine.ContractView
+	json.Unmarshal(e.must("contract", "list", "--run", id), &cs)
+	if len(cs) != 1 || cs[0].Resolver != "" {
+		t.Fatalf("contract after a tampered bundle: %+v", cs)
+	}
 	if _, err := os.Stat(filepath.Join(e.home, "escape")); err == nil {
 		t.Fatal("a bundle wrote outside runs/")
 	}

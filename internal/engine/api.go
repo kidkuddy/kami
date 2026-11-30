@@ -170,15 +170,16 @@ func (e *Engine) Handler() http.Handler {
 			return
 		}
 		var req struct {
-			Dir   string
-			Map   []string
-			Force bool
+			Dir        string
+			Map        []string
+			Force      bool
+			AcceptDefs bool `json:"accept_defs"`
 		}
 		if err := decode(r, &req); err != nil {
 			reply(w, nil, err)
 			return
 		}
-		sum, err := e.LeaseIn(req.Dir, req.Map, req.Force)
+		sum, err := e.LeaseIn(req.Dir, req.Map, req.Force, req.AcceptDefs)
 		reply(w, sum, err)
 	})
 	m.HandleFunc("GET /runs", func(w http.ResponseWriter, r *http.Request) {

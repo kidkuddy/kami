@@ -205,8 +205,10 @@ func (e *Engine) leaseEvents(run string) ([]eventbus.Event, error) {
 
 // LeaseIn loads the bundle in dir and resumes its runs here. maps rewrite paths ("FROM=TO", e.g.
 // the other host's home) in runs, contracts, Auras and events. A run that exists here and is not
-// leased out is refused unless force: two daemons must never both own a run.
-func (e *Engine) LeaseIn(dir string, maps []string, force bool) (*LeaseSummary, error) {
+// leased out is refused unless force: two daemons must never both own a run. acceptDefs lets the
+// bundle pin workflow versions this daemon has not seen: the night worker takes them from the
+// control plane; the control plane never takes code back.
+func (e *Engine) LeaseIn(dir string, maps []string, force, acceptDefs bool) (*LeaseSummary, error) {
 	if !filepath.IsAbs(dir) {
 		return nil, uerr("USAGE", "the bundle dir must be an absolute path")
 	}
@@ -271,6 +273,9 @@ func (e *Engine) LeaseIn(dir string, maps []string, force bool) (*LeaseSummary, 
 		if e.defs[d.Hash] != nil {
 			continue
 		}
+		if !acceptDefs { // workflow code is the code runs execute: a returning bundle runs on what this daemon pinned itself
+			return nil, uerr("INVALID", "bundle brings workflow %s/%s %s, which is not pinned here (--accept-defs takes it)", d.Kekkai, d.Workflow, d.Hash)
+		}
 		w, err := kamui.Load(d.Entry, kamui.BundleReader(d.Files))
 		if err != nil {
 			return nil, uerr("INVALID", "pinned workflow %s/%s does not load here: %v", d.Kekkai, d.Workflow, err)
@@ -284,20 +289,22 @@ func (e *Engine) LeaseIn(dir string, maps []string, force bool) (*LeaseSummary, 
 		e.defs[d.Hash] = w
 	}
 	// r.State names step dirs (runs/<id>/<state>.<visit>.<attempt>): it must be a state of the run's pinned workflow.
+	byID := map[string]*Run{}
 	for _, r := range b.Runs {
-		if w := e.defs[r.DefHash]; w == nil || w.States[r.State] == nil {
+		if w := e.defs[r.DefHash]; w == nil || w.States[r.State] == nil || !safeName.MatchString(r.State) {
 			return nil, uerr("INVALID", "bundle run %s: state %q is not in its pinned workflow %s", r.ID, r.State, r.DefHash)
 		}
-	}
-	kekkaiOf := map[string]string{}
-	for _, r := range b.Runs {
-		kekkaiOf[r.ID] = r.Kekkai
+		byID[r.ID] = r
 	}
 	for _, c := range b.Contracts {
-		if !safeID.MatchString(c.ID) {
-			return nil, uerr("INVALID", "bundle contract %q: not a valid id", c.ID)
+		r := byID[c.RunID]
+		if !safeID.MatchString(c.ID) || r == nil {
+			return nil, uerr("INVALID", "bundle contract %q: not a valid id, or its run %q is not in the bundle", c.ID, c.RunID)
 		}
-		c.Kekkai = kekkaiOf[c.RunID] // its resolver comes from its run's kekkai, never one the bundle names
+		if old := e.contracts[c.ID]; old != nil && old.RunID != c.RunID {
+			return nil, uerr("CONFLICT", "bundle contract %s belongs to run %s here, not %s", c.ID, old.RunID, c.RunID)
+		}
+		e.contractPolicy(c, r)
 	}
 
 	sum := &LeaseSummary{Dir: dir, Origin: b.From}
@@ -372,6 +379,39 @@ func (e *Engine) LeaseIn(dir string, maps []string, force bool) (*LeaseSummary, 
 		}
 	}
 	return sum, nil
+}
+
+// contractPolicy sets who may answer c, and with what command, from r's pinned workflow, the way
+// the contract was opened: a bundle's own resolver, mode, lock or kekkai is never trusted.
+func (e *Engine) contractPolicy(c *Contract, r *Run) {
+	w := e.defs[r.DefHash]
+	c.Kekkai = r.Kekkai
+	switch c.Origin {
+	case "state":
+		st := w.States[c.Step]
+		if st == nil || !st.Step.IsContract() { // not a question this workflow asks: only a human answers it
+			c.Lock, c.Mode, c.Resolver = true, nil, ""
+			return
+		}
+		s := st.Step
+		c.Lock, c.Mode, c.Resolver = s.HumanOnly(), s.Mode, s.Resolver
+		if c.Mode == nil && !c.Lock {
+			c.Mode = w.AFK
+		}
+		if c.Resolver == "" && w.AFK != nil && !c.Lock {
+			c.Resolver = w.AFK.Resolver
+		}
+	case "worker":
+		c.Lock, c.Mode, c.Resolver = false, w.AFK, ""
+		if w.AFK != nil {
+			c.Resolver = w.AFK.Resolver
+		}
+	default: // engine blockers have no resolver
+		c.Origin, c.Mode, c.Resolver = "engine", nil, ""
+	}
+	if c.Override != nil {
+		c.Override.Resolver = "" // an override sets a mode, never a command
+	}
 }
 
 // copyTree copies src into dst, overwriting files; a missing src copies nothing.

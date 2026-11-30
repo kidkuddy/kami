@@ -117,7 +117,9 @@ const usage = `kami — the Kami agent OS
   kami afk show <run> | set <attended|afk|grace=10m> (--run ID | --contract ID)
 
   kami lease out <run>... -o DIR [--events]   hand runs (and their children) to another daemon; they park here
-  kami lease in DIR [--map FROM=TO]... [--force]  take a bundle's runs (back) and resume them here
+  kami lease in DIR [--map FROM=TO]... [--force] [--accept-defs]
+                                           take a bundle's runs (back) and resume them here; only the
+                                           worker side takes workflow versions it has not pinned
 
   kami events tail [-f] [--since ID] [--type PREFIX] [--kekkai K] [--run R]
 
@@ -1126,14 +1128,14 @@ func cmdLease(sub string, args []string) error {
 		dir, _ := filepath.Abs(f.get("o"))
 		data, err = call("POST", "/lease/out", map[string]any{"runs": f.pos, "dir": dir, "events": f.has("events")}, &sum)
 	case "in":
-		f, perr := parse(args, map[string]bool{"map": true, "force": false}, nil)
+		f, perr := parse(args, map[string]bool{"map": true, "force": false, "accept-defs": false}, nil)
 		if perr != nil || len(f.pos) != 1 {
-			return fail("USAGE", "usage: kami lease in DIR [--map FROM=TO]... [--force]")
+			return fail("USAGE", "usage: kami lease in DIR [--map FROM=TO]... [--force] [--accept-defs]")
 		}
 		dir, _ := filepath.Abs(f.pos[0])
-		data, err = call("POST", "/lease/in", map[string]any{"dir": dir, "map": f.vals["map"], "force": f.has("force")}, &sum)
+		data, err = call("POST", "/lease/in", map[string]any{"dir": dir, "map": f.vals["map"], "force": f.has("force"), "accept_defs": f.has("accept-defs")}, &sum)
 	default:
-		return fail("USAGE", "usage: kami lease out <run>... -o DIR [--events] | in DIR [--map FROM=TO]... [--force]")
+		return fail("USAGE", "usage: kami lease out <run>... -o DIR [--events] | in DIR [--map FROM=TO]... [--force] [--accept-defs]")
 	}
 	if err != nil {
 		return err
