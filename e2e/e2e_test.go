@@ -1386,3 +1386,16 @@ func TestLeaseTree(t *testing.T) {
 		t.Fatal("no lease.in event on the parent")
 	}
 }
+
+func TestLeaseRefusesBadBundle(t *testing.T) {
+	e := newEnv(t)
+	dir := filepath.Join(e.root, "evil")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(filepath.Join(dir, "lease.json"), []byte(`{"from":"x","runs":[{"id":"../../escape","kekkai":"test","workflow":"gate","state":"ship_it","status":"waiting"}]}`), 0o600)
+	e.refused(4, "not a valid id", "lease", "in", dir)
+	os.WriteFile(filepath.Join(dir, "lease.json"), []byte(`{"from":"x","runs":[{"id":"06h2s9f9f00gqaktmg2m3zyg68","kekkai":"../../x","workflow":"gate","state":"ship_it","status":"waiting"}]}`), 0o600)
+	e.refused(4, "not a valid id", "lease", "in", dir)
+	if _, err := os.Stat(filepath.Join(e.home, "escape")); err == nil {
+		t.Fatal("a bundle wrote outside runs/")
+	}
+}

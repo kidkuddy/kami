@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,11 @@ import (
 
 // KLeased is the step kind of a run handed to another daemon.
 const KLeased = "leased"
+
+var (
+	safeID   = regexp.MustCompile(`^[0-9a-z]{26}$`) // NewID's shape
+	safeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+)
 
 // Bundle is what crosses between daemons.
 type Bundle struct {
@@ -237,6 +243,17 @@ func (e *Engine) LeaseIn(dir string, maps []string, force bool) (*LeaseSummary, 
 		}
 		for i := range b.Events {
 			remap(&b.Events[i])
+		}
+	}
+
+	// A bundle comes from another host: its ids become paths (runs/<id>) and its kekkai names pick
+	// the config and scripts a run executes, so they must be plain names.
+	for _, r := range b.Runs {
+		if !safeID.MatchString(r.ID) || (r.Parent != "" && !safeID.MatchString(r.Parent)) || !safeName.MatchString(r.Kekkai) {
+			return nil, uerr("INVALID", "bundle run %q (parent %q, kekkai %q): not a valid id or kekkai name", r.ID, r.Parent, r.Kekkai)
+		}
+		if _, err := os.Stat(filepath.Join(e.Home, "kekkai", r.Kekkai)); err != nil {
+			return nil, uerr("INVALID", "bundle run %s is in kekkai %q, which does not exist here", r.ID, r.Kekkai)
 		}
 	}
 
