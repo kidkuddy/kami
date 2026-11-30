@@ -116,6 +116,9 @@ const usage = `kami — the Kami agent OS
   kami contract resolve <id> [<answer>] [--field k=v]... [--data JSON] [--note T]
   kami afk show <run> | set <attended|afk|grace=10m> (--run ID | --contract ID)
 
+  kami lease out <run>... -o DIR [--events]   hand runs (and their children) to another daemon; they park here
+  kami lease in DIR [--map FROM=TO]... [--force]  take a bundle's runs (back) and resume them here
+
   kami events tail [-f] [--since ID] [--type PREFIX] [--kekkai K] [--run R]
 
   kami memory save [--about WHO] [--scope public|private|conduct|dm:<user>|chan:<channel>] <fact...>
@@ -179,6 +182,8 @@ func run(args []string) error {
 		return cmdState(sub, tailArgs(rest))
 	case "memory":
 		return cmdMemory(sub, tailArgs(rest))
+	case "lease":
+		return cmdLease(sub, tailArgs(rest))
 	}
 	return fail("USAGE", "unknown command %q (kami help)", cmd)
 }
@@ -1106,4 +1111,42 @@ func cmdMemory(sub string, args []string) error {
 		return emit(data, func() { fmt.Println("forgot " + f.pos[0]) })
 	}
 	return fail("USAGE", "usage: kami memory save|load|forget")
+}
+
+func cmdLease(sub string, args []string) error {
+	var sum engine.LeaseSummary
+	var data json.RawMessage
+	var err error
+	switch sub {
+	case "out":
+		f, perr := parse(args, map[string]bool{"o": true, "events": false}, map[string]string{"out": "o"})
+		if perr != nil || len(f.pos) == 0 || f.get("o") == "" {
+			return fail("USAGE", "usage: kami lease out <run>... -o DIR [--events]")
+		}
+		dir, _ := filepath.Abs(f.get("o"))
+		data, err = call("POST", "/lease/out", map[string]any{"runs": f.pos, "dir": dir, "events": f.has("events")}, &sum)
+	case "in":
+		f, perr := parse(args, map[string]bool{"map": true, "force": false}, nil)
+		if perr != nil || len(f.pos) != 1 {
+			return fail("USAGE", "usage: kami lease in DIR [--map FROM=TO]... [--force]")
+		}
+		dir, _ := filepath.Abs(f.pos[0])
+		data, err = call("POST", "/lease/in", map[string]any{"dir": dir, "map": f.vals["map"], "force": f.has("force")}, &sum)
+	default:
+		return fail("USAGE", "usage: kami lease out <run>... -o DIR [--events] | in DIR [--map FROM=TO]... [--force]")
+	}
+	if err != nil {
+		return err
+	}
+	return emit(data, func() {
+		verb := map[string]string{"out": "leased out", "in": "leased in"}[sub]
+		fmt.Printf("%s %d runs (%d active) %s %s", verb, len(sum.Runs), len(sum.Active), map[string]string{"out": "to", "in": "from"}[sub], sum.Dir)
+		if sum.Events > 0 {
+			fmt.Printf(", %d events", sum.Events)
+		}
+		if len(sum.Skipped) > 0 {
+			fmt.Printf(", skipped %s (already back)", strings.Join(sum.Skipped, " "))
+		}
+		fmt.Println()
+	})
 }

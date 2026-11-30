@@ -263,6 +263,9 @@ func (e *Engine) Resolve(id, answer string, data map[string]any, note string) (*
 }
 
 func (e *Engine) resolve(c *Contract, res Resolution) error {
+	if c.Status == KLeased {
+		return uerr("CONFLICT", "contract %s belongs to run %s, which is leased to another daemon; answer it there", c.ID, c.RunID)
+	}
 	if c.Status != "open" {
 		by := ""
 		if c.Resolution != nil {

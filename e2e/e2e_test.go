@@ -66,6 +66,12 @@ type env struct {
 func newEnv(t *testing.T, kekkais ...string) *env {
 	t.Helper()
 	t.Parallel()
+	return makeEnv(t, kekkais...)
+}
+
+// makeEnv is newEnv without t.Parallel, for a test that needs two daemons.
+func makeEnv(t *testing.T, kekkais ...string) *env {
+	t.Helper()
 	root, err := os.MkdirTemp("/tmp", "kami-e2e-") // short: unix socket paths cap at 103 bytes
 	if err != nil {
 		t.Fatal(err)
@@ -1293,5 +1299,90 @@ func TestEventsSSE(t *testing.T) {
 		if err1 != nil || err2 != nil || first <= after {
 			t.Fatalf("after Last-Event-ID %s the first line is %q", lastID, sc.Text())
 		}
+	}
+}
+
+// --- lease: a run handed to another daemon and back --------------------------------------
+
+func (e *env) lease(args ...string) engine.LeaseSummary {
+	e.t.Helper()
+	var s engine.LeaseSummary
+	json.Unmarshal(e.must(append([]string{"lease"}, args...)...), &s)
+	return s
+}
+
+func originOf(v runView, typ string) string {
+	for _, ev := range v.Events {
+		if ev["type"] == typ {
+			if d, ok := ev["data"].(map[string]any); ok {
+				return fmt.Sprint(d["origin"])
+			}
+		}
+	}
+	return ""
+}
+
+func TestLeaseChild(t *testing.T) {
+	t.Parallel()
+	mac, vm := makeEnv(t), makeEnv(t)
+	parent := mac.start_("lease-parent", "--inputs", fmt.Sprintf(`{"items": [1, 2], "where": "%s/x"}`, mac.root))
+	v := mac.waitRun(parent, short, "two children", func(v runView) bool { return len(v.Children) == 2 })
+	kid1, kid2 := v.Children[0].ID, v.Children[1].ID
+	c1 := mac.openContract(kid1, short)
+	mac.openContract(kid2, short)
+
+	out := filepath.Join(mac.root, "night")
+	s := mac.lease("out", kid1, "-o", out)
+	expect(t, "leased runs", strings.Join(s.Runs, ","), kid1)
+	expect(t, "parked", mac.show(kid1).Step.Kind, "leased")
+	mac.refused(5, "leased", "contract", "resolve", c1.ID, "ship")
+	mac.refused(5, "leased", "run", "upgrade", kid1)
+	mac.refused(5, "leased", "run", "cancel", parent)
+	mac.refused(5, "leased", "lease", "out", kid1, "-o", out+"2")
+
+	s = vm.lease("in", out, "--map", mac.root+"="+vm.root)
+	expect(t, "vm resumed", strings.Join(s.Active, ","), kid1)
+	expect(t, "path mapped", vm.show(kid1).Vars["where"], vm.root+"/x")
+	vc := vm.openContract(kid1, short)
+	expect(t, "same contract", vc.ID, c1.ID)
+	vm.must("contract", "resolve", vc.ID, "ship")
+	vm.waitStatus(kid1, "done", short)
+
+	back := filepath.Join(vm.root, "morning")
+	vm.lease("out", kid1, "-o", back, "--events")
+	s = mac.lease("in", back, "--map", vm.root+"="+mac.root)
+	if s.Events == 0 {
+		t.Fatal("no events carried back")
+	}
+	k := mac.waitStatus(kid1, "done", short)
+	expect(t, "report", k.Report, "shipped 1 at "+mac.root+"/x")
+	expect(t, "audit origin", originOf(k, "contract.resolved") != "", true)
+	mac.refused(5, "owned here", "lease", "in", out) // the stale outbound bundle cannot overwrite it
+	mac.must("contract", "resolve", mac.openContract(kid2, short).ID, "ship")
+	expect(t, "parent", mac.waitStatus(parent, "done", short).Outcome, "all_good")
+}
+
+func TestLeaseTree(t *testing.T) {
+	t.Parallel()
+	mac, vm := makeEnv(t), makeEnv(t)
+	parent := mac.start_("lease-parent", "--inputs", `{"items": [1, 2], "where": "w"}`)
+	v := mac.waitRun(parent, short, "two children", func(v runView) bool { return len(v.Children) == 2 })
+	for _, c := range v.Children {
+		mac.openContract(c.ID, short)
+	}
+	out := filepath.Join(mac.root, "night")
+	s := mac.lease("out", parent, "-o", out)
+	expect(t, "whole tree", len(s.Runs), 3)
+	vm.lease("in", out)
+	for _, c := range v.Children {
+		vm.must("contract", "resolve", vm.openContract(c.ID, short).ID, "ship")
+	}
+	vm.waitStatus(parent, "done", short)
+	back := filepath.Join(vm.root, "morning")
+	vm.lease("out", parent, "-o", back, "--events")
+	mac.lease("in", back)
+	expect(t, "parent back", mac.waitStatus(parent, "done", short).Outcome, "all_good")
+	if hasEvent(mac.show(parent), "lease.in") != true {
+		t.Fatal("no lease.in event on the parent")
 	}
 }

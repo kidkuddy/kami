@@ -309,6 +309,9 @@ func (e *Engine) scheduleTriggersLocked() map[string]string {
 		}
 	}
 	scheduled := map[string]string{}
+	if os.Getenv("KAMI_NO_TRIGGERS") != "" { // a lease worker runs only what it was handed
+		return scheduled
+	}
 	names, _ := kekkai.List(e.Home)
 	for _, kn := range names {
 		k, err := kekkai.Load(e.Home, kn)

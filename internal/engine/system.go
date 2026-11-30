@@ -33,6 +33,9 @@ func (e *Engine) System(id, text, state, answer string, vars map[string]any) (*R
 	if Terminal(r.Status) {
 		return nil, uerr("CONFLICT", "run %s is already %s", r.ID, r.Status)
 	}
+	if e.leased(r) {
+		return nil, leasedErr(r)
+	}
 	var open *Contract
 	for _, c := range e.contracts {
 		if c.RunID != r.ID || c.Status != "open" {
