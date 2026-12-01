@@ -14,6 +14,7 @@ import (
 
 	"kami/internal/eventbus"
 	"kami/internal/kamui"
+	"kami/internal/state"
 )
 
 // Envelope is every API response: {ok, data, error}.
@@ -146,6 +147,28 @@ func (e *Engine) Handler() http.Handler {
 		}
 		run, err := e.StartRun(req.Kekkai, req.Workflow, req.Entry, normMap(req.Inputs), afk)
 		reply(w, e.view(run), err)
+	})
+	m.HandleFunc("POST /archive", func(w http.ResponseWriter, r *http.Request) {
+		if err := workerOnly(r); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		var req struct{ Older string }
+		if err := decode(r, &req); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		age := archiveAfter()
+		if req.Older != "" {
+			d, err := time.ParseDuration(req.Older)
+			if err != nil || d < 0 {
+				reply(w, nil, uerr("USAGE", "--older wants a duration like 72h, got %q", req.Older))
+				return
+			}
+			age = d
+		}
+		sum, err := e.ArchiveRuns(age)
+		reply(w, sum, err)
 	})
 	m.HandleFunc("POST /lease/out", func(w http.ResponseWriter, r *http.Request) {
 		if err := workerOnly(r); err != nil {
@@ -517,6 +540,7 @@ func (e *Engine) handleEvents(w http.ResponseWriter, r *http.Request) {
 // RunView is a run as the CLI shows it.
 type RunView struct {
 	*Run
+	Archived  bool           `json:"archived,omitempty"` // read from the archive namespace: finished long ago
 	Contracts []ContractView `json:"contracts,omitempty"`
 	Auras     []*Aura        `json:"auras,omitempty"`
 	Children  []RunBrief     `json:"children,omitempty"`
@@ -532,6 +556,7 @@ type RunBrief struct {
 	Status   string    `json:"status"`
 	Parent   string    `json:"parent,omitempty"`
 	Updated  time.Time `json:"updated_at"`
+	Archived bool      `json:"archived,omitempty"`
 }
 
 func clone[T any](v *T) *T {
@@ -554,31 +579,62 @@ func (e *Engine) view(r *Run) *Run {
 }
 
 func brief(r *Run) RunBrief {
-	return RunBrief{r.ID, r.Kekkai, r.Workflow, r.State, r.Status, r.Parent, r.Updated}
+	return RunBrief{ID: r.ID, Kekkai: r.Kekkai, Workflow: r.Workflow, State: r.State, Status: r.Status, Parent: r.Parent, Updated: r.Updated}
 }
 
 // ListRuns filters runs; vars are "k=v" pairs matched as strings.
 func (e *Engine) ListRuns(status, k string, vars []string) []RunBrief {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	var out []RunBrief
 	for _, r := range e.runs {
-		if (status != "" && r.Status != status && !(status == "active" && !Terminal(r.Status))) || (k != "" && r.Kekkai != k) {
-			continue
-		}
-		ok := true
-		for _, kv := range vars {
-			key, val, _ := strings.Cut(kv, "=")
-			v, found := kamui.Lookup(r.Vars, key)
-			if !found || kamui.Stringify(v) != val {
-				ok = false
-			}
-		}
-		if ok {
+		if listed(r, status, k, vars) {
 			out = append(out, brief(r))
 		}
 	}
+	e.mu.Unlock()
+	// a lookup by var (a thread's runs, a goal's tickets) also finds archived runs: a reply in an old
+	// thread must still see what ran there
+	if len(vars) > 0 && status != "active" && e.Archive != nil {
+		out = append(out, e.archivedRuns(status, k, vars)...)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func listed(r *Run, status, k string, vars []string) bool {
+	if (status != "" && r.Status != status && !(status == "active" && !Terminal(r.Status))) || (k != "" && r.Kekkai != k) {
+		return false
+	}
+	for _, kv := range vars {
+		key, val, _ := strings.Cut(kv, "=")
+		v, found := kamui.Lookup(r.Vars, key)
+		if !found || kamui.Stringify(v) != val {
+			return false
+		}
+	}
+	return true
+}
+
+// archivedRuns: archived runs matching vars (narrowed in SQL by each value's text, then checked exactly).
+func (e *Engine) archivedRuns(status, k string, vars []string) []RunBrief {
+	var where []string
+	for _, kv := range vars {
+		_, val, _ := strings.Cut(kv, "=")
+		where = append(where, "instr(doc, "+state.Q(val)+") > 0")
+	}
+	docs, err := e.Archive.Docs("runs", strings.Join(where, " AND "))
+	if err != nil {
+		return nil
+	}
+	var out []RunBrief
+	for _, d := range docs {
+		r := &Run{}
+		if json.Unmarshal(d, r) == nil && listed(r, status, k, vars) {
+			b := brief(r)
+			b.Archived = true
+			out = append(out, b)
+		}
+	}
 	return out
 }
 
@@ -588,7 +644,18 @@ func (e *Engine) ShowRun(id string) (*RunView, error) {
 	r, err := e.findRun(id)
 	if err != nil {
 		e.mu.Unlock()
-		return nil, err
+		if ue, ok := err.(*UserError); !ok || ue.Code != "NOT_FOUND" {
+			return nil, err
+		}
+		v, aerr := e.archivedView(id)
+		if aerr != nil {
+			if errors.Is(aerr, ErrNotFound) {
+				return nil, err
+			}
+			return nil, aerr
+		}
+		e.addEvents(v)
+		return v, nil
 	}
 	v := &RunView{Run: clone(r)}
 	for _, c := range e.contracts {
@@ -614,10 +681,15 @@ func (e *Engine) ShowRun(id string) (*RunView, error) {
 	for _, c := range kids {
 		v.Children = append(v.Children, brief(c))
 	}
-	runID := r.ID
 	e.mu.Unlock()
+	e.addEvents(v)
+	return v, nil
+}
+
+// addEvents attaches the run's last 200 events, and sorts its contracts.
+func (e *Engine) addEvents(v *RunView) {
 	sort.Slice(v.Contracts, func(i, j int) bool { return v.Contracts[i].ID < v.Contracts[j].ID })
-	if evs, err := e.Bus.Since(0, eventbus.Filter{Run: runID}, 100000); err == nil {
+	if evs, err := e.Bus.Since(0, eventbus.Filter{Run: v.Run.ID}, 100000); err == nil {
 		if len(evs) > 200 {
 			evs = evs[len(evs)-200:]
 		}
@@ -625,7 +697,6 @@ func (e *Engine) ShowRun(id string) (*RunView, error) {
 			v.Events = append(v.Events, ev)
 		}
 	}
-	return v, nil
 }
 
 // ContractView adds the effective AFK mode to a contract.

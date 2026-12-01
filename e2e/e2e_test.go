@@ -236,6 +236,7 @@ func (e *env) refused(code int, want string, args ...string) {
 
 type runView struct {
 	engine.Run
+	Archived  bool                  `json:"archived"`
 	Auras     []engine.Aura         `json:"auras"`
 	Contracts []engine.ContractView `json:"contracts"`
 	Children  []engine.RunBrief     `json:"children"`
@@ -556,13 +557,17 @@ func TestProbeWait(t *testing.T) {
 	id := e.start_("probe-wait")
 	v := e.waitStatus(id, "done", short)
 	expect(t, "report", v.Report, "3")
-	out, err := exec.Command("git", "-C", filepath.Join(e.root, "store"), "log", "--format=%s").Output()
+	flush := exec.Command("memento", "commit") // writes batched by MEMENTO_COMMIT_EVERY (an older memento has no commit: nothing to flush)
+	flush.Env = e.vars
+	flush.Run()
+	out, err := exec.Command("git", "-C", filepath.Join(e.root, "store"), "log", "--format=%B").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// "created" and "waiting"; the two pending probes before "ready" write nothing
-	commits := strings.Count(string(out), "kami: run "+id+" poll")
-	expect(t, "memento commits in state poll", commits, 2)
+	// "created" and "waiting"; the two pending probes before "ready" write nothing. Counted in the
+	// commit bodies: a batched commit lists every write it carries.
+	writes := strings.Count(string(out), "kami: run "+id+" poll")
+	expect(t, "memento writes in state poll", writes, 2)
 }
 
 // A probe that errors is retried with backoff; only max_errors (default 3) errors in a
@@ -1472,4 +1477,49 @@ func TestOnResume(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// --- archive: finished run trees leave the live namespace ----------------------------------
+
+func TestArchive(t *testing.T) {
+	e := newEnv(t)
+	done := e.start_("spawn", "--inputs", `{"items": [1, 3]}`)
+	v := e.waitStatus(done, "done", short)
+	kid := v.Children[0].ID
+	live := e.start_("gate")
+	e.openContract(live, short)
+
+	var sum engine.ArchiveSummary
+	json.Unmarshal(e.must("archive", "--older", "0s"), &sum)
+	expect(t, "archived runs (parent + 2 children)", sum.Runs, 3)
+
+	var list []engine.RunBrief
+	json.Unmarshal(e.must("run", "list"), &list)
+	expect(t, "live runs left", len(list), 1)
+	expect(t, "the open one stays", list[0].ID, live)
+
+	a := e.show(done[:12]) // prefix ids work for archived runs too
+	expect(t, "archived", a.Archived, true)
+	expect(t, "archived report", a.Report, "all good")
+	expect(t, "archived children", len(a.Children), 2)
+	if !hasEvent(a, "run.finished") {
+		t.Fatal("an archived run keeps its events")
+	}
+	expect(t, "archived child", e.show(kid).Parent, done)
+	json.Unmarshal(e.must("run", "list", "--var", "n=3"), &list) // a lookup by var still finds archived runs
+	if len(list) != 1 || !list[0].Archived || list[0].Workflow != "child" {
+		t.Fatalf("run list --var n=3 = %+v, want the archived child", list)
+	}
+	json.Unmarshal(e.must("run", "list", "--var", "n=3", "--status", "active"), &list)
+	expect(t, "active lookups skip the archive", len(list), 0)
+
+	e.crash() // a restart loads only what is live
+	e.start()
+	json.Unmarshal(e.must("run", "list"), &list)
+	expect(t, "live after restart", len(list), 1)
+	e.must("contract", "resolve", e.openContract(live, short).ID, "ship")
+	e.waitStatus(live, "done", short)
+	json.Unmarshal(e.must("archive", "--older", "1h"), &sum)
+	expect(t, "nothing finished an hour ago", sum.Runs, 0)
+	e.refused(3, "no run", "run", "show", "zzzzzzzzzzzz")
 }

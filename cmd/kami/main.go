@@ -116,6 +116,8 @@ const usage = `kami — the Kami agent OS
   kami contract resolve <id> [<answer>] [--field k=v]... [--data JSON] [--note T]
   kami afk show <run> | set <attended|afk|grace=10m> (--run ID | --contract ID)
 
+  kami archive [--older 72h]                move run trees finished that long ago to the archive namespace
+                                           (the daemon does it daily; KAMI_ARCHIVE_AFTER, "off" disables)
   kami lease out <run>... -o DIR [--events]   hand runs (and their children) to another daemon; they park here
   kami lease in DIR [--map FROM=TO]... [--force] [--accept-defs]
                                            take a bundle's runs (back) and resume them here; only the
@@ -186,6 +188,8 @@ func run(args []string) error {
 		return cmdMemory(sub, tailArgs(rest))
 	case "lease":
 		return cmdLease(sub, tailArgs(rest))
+	case "archive":
+		return cmdArchive(rest)
 	}
 	return fail("USAGE", "unknown command %q (kami help)", cmd)
 }
@@ -1150,5 +1154,20 @@ func cmdLease(sub string, args []string) error {
 			fmt.Printf(", skipped %s (already back)", strings.Join(sum.Skipped, " "))
 		}
 		fmt.Println()
+	})
+}
+
+func cmdArchive(args []string) error {
+	f, err := parse(args, map[string]bool{"older": true}, nil)
+	if err != nil || len(f.pos) > 0 {
+		return fail("USAGE", "usage: kami archive [--older 72h]")
+	}
+	var sum engine.ArchiveSummary
+	data, err := call("POST", "/archive", map[string]any{"older": f.get("older")}, &sum)
+	if err != nil {
+		return err
+	}
+	return emit(data, func() {
+		fmt.Printf("archived %d runs, %d contracts, %d pinned workflows\n", sum.Runs, sum.Contracts, sum.Defs)
 	})
 }
