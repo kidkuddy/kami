@@ -92,6 +92,11 @@ func serve() error {
 	defer os.Remove(sock)
 
 	eng := engine.New(h, mem, bus, bin, sock)
+	eng.Archive = &state.Memento{NS: ns + "-archive", Bin: mem.Bin}
+	if os.Getenv("MEMENTO_COMMIT_EVERY") == "" {
+		// one commit per 10s instead of per write: the daemon writes in bursts (memento ignores it if old)
+		os.Setenv("MEMENTO_COMMIT_EVERY", "10s")
+	}
 	var ready atomic.Bool
 	srv := &http.Server{Handler: engine.Booting(&ready, eng.Handler()), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)

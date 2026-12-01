@@ -92,6 +92,15 @@ kami kekkai resume work            # or wait for 09:00
 A kekkai's `on_resume: <command>` (in `kekkai.yaml`, kekkai-relative like a script) runs each
 time it resumes, after its runs are released; its exit lands in the log as `kekkai.on_resume`.
 
+## Archive
+
+Every write rewrites the whole live namespace, so finished runs move out: a run tree whose runs are
+all finished, the newest more than `KAMI_ARCHIVE_AFTER` ago (default `72h`, `off` disables), moves
+with its contracts and Auras to `<ns>-archive`, as do pinned workflows no live run uses. The daemon
+does it a minute after boot and daily; `kami archive [--older 72h]` does it now. `kami run show`
+still finds an archived run (`archived: true`); `run list` shows live runs only. The daemon also
+sets `MEMENTO_COMMIT_EVERY=10s` (unless set), so memento commits once per 10s instead of per write.
+
 ## Leases: a night worker
 
 `kami lease out <run>... -o DIR` hands runs (and their children) to another Kami daemon and parks

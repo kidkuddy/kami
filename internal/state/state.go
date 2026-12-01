@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -342,4 +344,84 @@ func TestStore(dir string) ([]string, error) {
 		}
 	}
 	return append(env, "MEMENTO_STORE="+dir), nil
+}
+
+// MoveRuns moves runs ids, with their contracts and Auras, and the pinned bundles defs, to dst (an
+// archive namespace): one write there, then one here. A crash between the two leaves the rows in
+// both; moving them again replaces them in dst, so it is safe to repeat.
+func (m *Memento) MoveRuns(dst *Memento, ids, defs []string) error {
+	if len(ids) == 0 && len(defs) == 0 {
+		return nil
+	}
+	if err := dst.Ensure(); err != nil {
+		return err
+	}
+	in := func(col string, vals []string) string {
+		q := make([]string, len(vals))
+		for i, v := range vals {
+			q[i] = Q(v)
+		}
+		return col + " IN (" + strings.Join(append(q, "''"), ",") + ")"
+	}
+	parts := []struct{ table, where string }{
+		{"runs", in("id", ids)}, {"contracts", in("run_id", ids)}, {"auras", in("run_id", ids)}, {"defs", in("hash", defs)},
+	}
+	var ins, del strings.Builder
+	for _, p := range parts {
+		rows, err := m.Query("SELECT * FROM " + p.table + " WHERE " + p.where)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			cols := make([]string, 0, len(row))
+			for c := range row {
+				cols = append(cols, c)
+			}
+			sort.Strings(cols)
+			vals := make([]string, len(cols))
+			for i, c := range cols {
+				switch v := row[c].(type) {
+				case nil:
+					vals[i] = "NULL"
+				case string:
+					vals[i] = Q(v)
+				case float64:
+					vals[i] = strconv.FormatFloat(v, 'f', -1, 64)
+				default:
+					raw, _ := json.Marshal(v)
+					vals[i] = Q(string(raw))
+				}
+			}
+			fmt.Fprintf(&ins, "INSERT OR REPLACE INTO %s(%s) VALUES(%s);\n", p.table, strings.Join(cols, ","), strings.Join(vals, ","))
+		}
+		fmt.Fprintf(&del, "DELETE FROM %s WHERE %s;\n", p.table, p.where)
+	}
+	msg := fmt.Sprintf("kami: archive %d runs, %d pinned workflows", len(ids), len(defs))
+	if ins.Len() > 0 {
+		if err := dst.Exec(ins.String(), msg); err != nil {
+			return fmt.Errorf("archive write: %w", err)
+		}
+	}
+	return m.Exec(del.String(), msg)
+}
+
+// ArchivedRun reads one run doc from an archive namespace by id prefix ("" when there is none), with
+// its contracts' docs and the briefs of its children.
+func (m *Memento) ArchivedRun(prefix string) (run json.RawMessage, contracts, children []json.RawMessage, err error) {
+	rows, err := m.Query("SELECT id, doc FROM runs WHERE id LIKE " + Q(prefix+"%") + " LIMIT 2")
+	if err != nil || len(rows) == 0 {
+		return nil, nil, nil, err
+	}
+	if len(rows) > 1 {
+		return nil, nil, nil, fmt.Errorf("run id prefix %q matches more than one archived run", prefix)
+	}
+	id, _ := rows[0]["id"].(string)
+	doc, _ := rows[0]["doc"].(string)
+	if contracts, err = m.Docs("contracts", "run_id="+Q(id)); err != nil {
+		return nil, nil, nil, err
+	}
+	if children, err = m.Docs("runs", "parent="+Q(id)); err != nil {
+		return nil, nil, nil, err
+	}
+	return json.RawMessage(doc), contracts, children, nil
 }

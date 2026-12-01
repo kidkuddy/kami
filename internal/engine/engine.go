@@ -27,8 +27,9 @@ type Engine struct {
 	Home    string
 	Mem     *state.Memento
 	Bus     *eventbus.Bus
-	KamiBin string // put on workers' PATH so they can call `kami`
-	Sock    string // socket path handed to workers
+	KamiBin string         // put on workers' PATH so they can call `kami`
+	Sock    string         // socket path handed to workers
+	Archive *state.Memento // finished run trees move here (archive.go); nil keeps everything live
 
 	mu        sync.Mutex
 	runs      map[string]*Run
@@ -198,6 +199,7 @@ func (e *Engine) Boot() error {
 		e.recover(e.runs[id])
 	}
 	e.scheduleTriggersLocked()
+	e.armArchive(time.Minute)
 	e.event(nil, "daemon.started", map[string]any{"runs_resumed": len(ids)})
 	return nil
 }
