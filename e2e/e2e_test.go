@@ -1506,6 +1506,12 @@ func TestArchive(t *testing.T) {
 		t.Fatal("an archived run keeps its events")
 	}
 	expect(t, "archived child", e.show(kid).Parent, done)
+	json.Unmarshal(e.must("run", "list", "--var", "n=3"), &list) // a lookup by var still finds archived runs
+	if len(list) != 1 || !list[0].Archived || list[0].Workflow != "child" {
+		t.Fatalf("run list --var n=3 = %+v, want the archived child", list)
+	}
+	json.Unmarshal(e.must("run", "list", "--var", "n=3", "--status", "active"), &list)
+	expect(t, "active lookups skip the archive", len(list), 0)
 
 	e.crash() // a restart loads only what is live
 	e.start()

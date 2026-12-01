@@ -14,6 +14,7 @@ import (
 
 	"kami/internal/eventbus"
 	"kami/internal/kamui"
+	"kami/internal/state"
 )
 
 // Envelope is every API response: {ok, data, error}.
@@ -555,6 +556,7 @@ type RunBrief struct {
 	Status   string    `json:"status"`
 	Parent   string    `json:"parent,omitempty"`
 	Updated  time.Time `json:"updated_at"`
+	Archived bool      `json:"archived,omitempty"`
 }
 
 func clone[T any](v *T) *T {
@@ -577,31 +579,62 @@ func (e *Engine) view(r *Run) *Run {
 }
 
 func brief(r *Run) RunBrief {
-	return RunBrief{r.ID, r.Kekkai, r.Workflow, r.State, r.Status, r.Parent, r.Updated}
+	return RunBrief{ID: r.ID, Kekkai: r.Kekkai, Workflow: r.Workflow, State: r.State, Status: r.Status, Parent: r.Parent, Updated: r.Updated}
 }
 
 // ListRuns filters runs; vars are "k=v" pairs matched as strings.
 func (e *Engine) ListRuns(status, k string, vars []string) []RunBrief {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	var out []RunBrief
 	for _, r := range e.runs {
-		if (status != "" && r.Status != status && !(status == "active" && !Terminal(r.Status))) || (k != "" && r.Kekkai != k) {
-			continue
-		}
-		ok := true
-		for _, kv := range vars {
-			key, val, _ := strings.Cut(kv, "=")
-			v, found := kamui.Lookup(r.Vars, key)
-			if !found || kamui.Stringify(v) != val {
-				ok = false
-			}
-		}
-		if ok {
+		if listed(r, status, k, vars) {
 			out = append(out, brief(r))
 		}
 	}
+	e.mu.Unlock()
+	// a lookup by var (a thread's runs, a goal's tickets) also finds archived runs: a reply in an old
+	// thread must still see what ran there
+	if len(vars) > 0 && status != "active" && e.Archive != nil {
+		out = append(out, e.archivedRuns(status, k, vars)...)
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func listed(r *Run, status, k string, vars []string) bool {
+	if (status != "" && r.Status != status && !(status == "active" && !Terminal(r.Status))) || (k != "" && r.Kekkai != k) {
+		return false
+	}
+	for _, kv := range vars {
+		key, val, _ := strings.Cut(kv, "=")
+		v, found := kamui.Lookup(r.Vars, key)
+		if !found || kamui.Stringify(v) != val {
+			return false
+		}
+	}
+	return true
+}
+
+// archivedRuns: archived runs matching vars (narrowed in SQL by each value's text, then checked exactly).
+func (e *Engine) archivedRuns(status, k string, vars []string) []RunBrief {
+	var where []string
+	for _, kv := range vars {
+		_, val, _ := strings.Cut(kv, "=")
+		where = append(where, "instr(doc, "+state.Q(val)+") > 0")
+	}
+	docs, err := e.Archive.Docs("runs", strings.Join(where, " AND "))
+	if err != nil {
+		return nil
+	}
+	var out []RunBrief
+	for _, d := range docs {
+		r := &Run{}
+		if json.Unmarshal(d, r) == nil && listed(r, status, k, vars) {
+			b := brief(r)
+			b.Archived = true
+			out = append(out, b)
+		}
+	}
 	return out
 }
 
